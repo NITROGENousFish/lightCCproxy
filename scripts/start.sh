@@ -5,21 +5,33 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT"
 
-MODE="${1:-direct}"
-case "$MODE" in
-  direct) TARGET="DIRECT" ;;
-  7890)   TARGET="local-7890" ;;
-  -h|--help|help)
-    cat <<EOF
-usage: $0 [direct|7890]
+SUB_UPDATE=0
+POSARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --sub-update) SUB_UPDATE=1 ;;
+    -h|--help|help)
+      cat <<EOF
+usage: $0 [direct|7890] [--sub-update]
 
-  direct  default route for non-matched traffic → DIRECT (bypass)  [default]
-  7890    default route for non-matched traffic → 127.0.0.1:7890
+  direct        default route for non-matched traffic → DIRECT (bypass)  [default]
+  7890          default route for non-matched traffic → 127.0.0.1:7890
+  --sub-update  force re-download of the subscription (otherwise the cached
+                data/providers/sub.yaml is reused if present, with no network fetch)
 
 Anthropic/claude/segment domains always go to subscription nodes.
 EOF
-    exit 0 ;;
-  *) echo "usage: $0 [direct|7890]" >&2; exit 2 ;;
+      exit 0 ;;
+    -*) echo "unknown option: $arg" >&2; exit 2 ;;
+    *) POSARGS+=("$arg") ;;
+  esac
+done
+
+MODE="${POSARGS[0]:-direct}"
+case "$MODE" in
+  direct) TARGET="DIRECT" ;;
+  7890)   TARGET="local-7890" ;;
+  *) echo "usage: $0 [direct|7890] [--sub-update]" >&2; exit 2 ;;
 esac
 
 BIN="$ROOT/bin/mihomo"
@@ -30,6 +42,12 @@ DATA_DIR="$ROOT/data"
 LOG="$DATA_DIR/logs/mihomo.log"
 PID_FILE="$ROOT/run/mihomo.pid"
 CTRL="127.0.0.1:9090"
+
+# If the user sourced proxy-env.sh in this shell, every curl below would try to
+# reach the local controller *through* the proxy we're starting — which is what
+# produces "controller didn't respond in 3s". Strip proxy env vars for this script.
+unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+export no_proxy='*' NO_PROXY='*'
 
 [[ -x "$BIN" ]]      || { echo "mihomo binary missing → run ./scripts/update-binary.sh" >&2; exit 1; }
 [[ -s "$URL_FILE" ]] || { echo "claude_url.txt missing or empty (one subscription URL per line)" >&2; exit 1; }
@@ -52,14 +70,47 @@ mkdir -p "$DATA_DIR/logs" "$DATA_DIR/providers" "$ROOT/run"
 # generate runtime config — | as sed delimiter avoids URL slash collisions
 sed "s|__SUB_URL__|$URL|" "$TEMPLATE" > "$RUNTIME"
 
+# subscription cache handling: by default reuse the cached sub.yaml without
+# any network fetch; --sub-update forces a fresh download.
+SUB_CACHE="$DATA_DIR/providers/sub.yaml"
+if [[ "$SUB_UPDATE" -eq 1 ]]; then
+  rm -f "$SUB_CACHE"
+  echo "subscription update requested — will re-download from URL on startup."
+elif [[ -s "$SUB_CACHE" ]]; then
+  # Switch the 'sub' proxy-provider from http to file so mihomo loads the cached
+  # nodes locally and never re-fetches. Pass --sub-update to refresh.
+  python3 - "$RUNTIME" <<'PY'
+import re, sys, pathlib
+p = pathlib.Path(sys.argv[1])
+text = p.read_text()
+new, n = re.subn(
+    r'^(  sub:\n)    type: http\n    url: "[^"]*"\n    interval: \d+\n',
+    r'\1    type: file\n',
+    text, count=1, flags=re.MULTILINE,
+)
+if n != 1:
+    sys.stderr.write("warning: could not rewrite 'sub' provider to type:file — template changed?\n")
+    sys.exit(0)
+p.write_text(new)
+PY
+  echo "using cached subscription at $SUB_CACHE (pass --sub-update to refresh)."
+fi
+
 nohup "$BIN" -d "$DATA_DIR" -f "$RUNTIME" >> "$LOG" 2>&1 &
 PID=$!
 echo "$PID" > "$PID_FILE"
 disown "$PID" 2>/dev/null || true
 
-# wait for controller — up to ~3s
+# wait for controller — up to ~15s (cold starts on slower hosts can exceed 3s)
 UP=0
-for _ in $(seq 1 30); do
+for _ in $(seq 1 150); do
+  # process died? bail with the log tail so the user sees why
+  if ! kill -0 "$PID" 2>/dev/null; then
+    echo "mihomo exited during startup — last lines of $LOG:" >&2
+    tail -n 20 "$LOG" >&2 || true
+    rm -f "$PID_FILE"
+    exit 1
+  fi
   if curl -fsS "http://$CTRL/version" >/dev/null 2>&1; then
     UP=1; break
   fi
@@ -67,7 +118,7 @@ for _ in $(seq 1 30); do
 done
 
 if [[ "$UP" -ne 1 ]]; then
-  echo "warning: controller didn't respond in 3s — check $LOG" >&2
+  echo "warning: controller didn't respond in 15s — check $LOG" >&2
   echo "(mihomo may still be starting; default route will be whatever the cache holds)" >&2
   exit 0
 fi
