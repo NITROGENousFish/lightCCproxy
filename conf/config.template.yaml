@@ -1,0 +1,69 @@
+mixed-port: 7891
+mode: rule
+log-level: info
+allow-lan: false
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+
+external-controller: 127.0.0.1:9090
+
+profile:
+  store-selected: true
+
+geodata-mode: true
+geo-auto-update: true
+geo-update-interval: 168
+geox-url:
+  geoip: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip-lite.dat"
+  geosite: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
+  mmdb: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country-lite.mmdb"
+
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff:
+    TLS:
+      ports: [443, 8443]
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+
+proxy-providers:
+  sub:
+    type: http
+    url: "__SUB_URL__"
+    interval: 3600
+    path: ./providers/sub.yaml
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+
+proxies:
+  - name: local-7890
+    type: socks5
+    server: 127.0.0.1
+    port: 7890
+    udp: true
+
+proxy-groups:
+  - name: AnthropicAuto
+    type: url-test
+    use: [sub]
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+  - name: SubManual
+    type: select
+    use: [sub]
+  - name: Anthropic
+    type: select
+    proxies: [AnthropicAuto, SubManual]
+  - name: Default
+    type: select
+    proxies: [DIRECT, local-7890]
+
+rules:
+  - DOMAIN-REGEX,(?i)(anthropic|claude|segment),Anthropic
+  - MATCH,Default

@@ -1,0 +1,8 @@
+.DS_Store
+.claude/*
+data/*
+claude_url.txt
+run_proxy_nodename.txt
+conf/runtime.yaml
+bin/mihomo
+run/mihomo.pid
